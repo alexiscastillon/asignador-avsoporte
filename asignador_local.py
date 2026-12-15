@@ -18,26 +18,35 @@ EQUIPO_AV = [
 ]
 
 def obtener_estado_nube():
+    """Devuelve el estado de Firebase, o None si no se pudo leer (así no se pisa nada con valores vacíos)."""
     try:
         res = requests.get(FIREBASE_URL, timeout=5)
         if res.status_code == 200:
             data = res.json()
             if data is not None:
                 return data
+            # Base vacía (primera vez): arrancamos de cero
+            return {
+                "ultimo_indice": -1,
+                "conteo_diario": {p["nombre"]: 0 for p in EQUIPO_AV},
+                "conteo_mensual": {p["nombre"]: 0 for p in EQUIPO_AV},
+                "mes_operacion": datetime.now().strftime("%Y-%m"),
+                "fecha_operacion": datetime.now().strftime("%Y-%m-%d"),
+                "log_actividad": []
+            }
+        print(f"⚠️ Firebase respondió {res.status_code}")
     except Exception as e:
         print("⚠️ Error leyendo Firebase:", e)
-    
-    return {
-        "ultimo_indice": -1,
-        "conteo_diario": {p["nombre"]: 0 for p in EQUIPO_AV},
-        "conteo_mensual": {p["nombre"]: 0 for p in EQUIPO_AV},
-        "mes_operacion": datetime.now().strftime("%Y-%m"),
-        "log_actividad": []
-    }
+    return None
+
+# Solo estas claves son del robot. Las fotos y los tags NUNCA se escriben desde acá.
+CLAVES_ROBOT = ["ultimo_indice", "conteo_diario", "conteo_mensual", "mes_operacion", "fecha_operacion", "log_actividad"]
 
 def guardar_estado_nube(estado):
     try:
-        requests.put(FIREBASE_URL, json=estado, timeout=5)
+        # PATCH actualiza solo estas claves y deja intactas "fotos" y "tags"
+        parcial = {k: estado[k] for k in CLAVES_ROBOT if k in estado}
+        requests.patch(FIREBASE_URL, json=parcial, timeout=5)
     except Exception as e:
         print("⚠️ Error guardando en Firebase:", e)
 
@@ -64,6 +73,12 @@ def ejecutar_ciclo(es_simulacion=False):
             return
 
     estado = obtener_estado_nube()
+    if estado is None:
+        print(f"[{ahora.strftime('%H:%M:%S')}] ⏸ No se pudo leer Firebase. Se saltea este ciclo para no pisar datos.")
+        return
+
+    estado.setdefault("conteo_diario", {})
+    estado.setdefault("conteo_mensual", {})
 
     # Reinicio automático mensual
     mes_actual = ahora.strftime("%Y-%m")
@@ -72,6 +87,13 @@ def ejecutar_ciclo(es_simulacion=False):
         estado["conteo_diario"] = {p["nombre"]: 0 for p in EQUIPO_AV}
         estado["mes_operacion"] = mes_actual
         registrar_log(estado, f"🧹 Cambio de mes ({mes_actual}): Contadores reiniciados.")
+
+    # Reinicio automático diario (el mensual sigue sumando)
+    hoy = ahora.strftime("%Y-%m-%d")
+    if estado.get("fecha_operacion") != hoy:
+        estado["conteo_diario"] = {p["nombre"]: 0 for p in EQUIPO_AV}
+        estado["fecha_operacion"] = hoy
+        registrar_log(estado, f"🌅 Nuevo día ({ahora.strftime('%d/%m')}): Contador diario reiniciado.")
 
     try:
         redmine = Redmine(URL_REDMINE, key=MI_API_KEY)
