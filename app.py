@@ -1,5 +1,7 @@
 import os
 import requests
+from datetime import datetime, timezone, timedelta
+from urllib.parse import quote
 from flask import Flask, render_template_string, jsonify, request
 
 app = Flask(__name__)
@@ -77,7 +79,12 @@ HTML_TEMPLATE = """
         <!-- Tarjetas del Equipo -->
         <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
             {% for p in integrantes %}
-            <div class="bg-white p-6 rounded-2xl border border-amber-100 card-shadow text-center relative flex flex-col items-center">
+            <div class="bg-white p-6 rounded-2xl card-shadow text-center relative flex flex-col items-center {{ 'border-4 border-emerald-500 ring-4 ring-emerald-100' if loop.index0 == turno_idx else 'border border-amber-100' }}">
+                {% if loop.index0 == turno_idx %}
+                <span class="absolute -top-3 px-3 py-1 bg-emerald-500 text-white font-bold text-[10px] rounded-full uppercase tracking-wider shadow">
+                    👉 Le toca el próximo ticket
+                </span>
+                {% endif %}
                 <div class="relative group cursor-pointer mb-3" onclick="triggerFoto('{{ p.nombre }}')">
                     <img id="img-{{ loop.index0 }}" src="{{ estado.fotos.get(p.nombre) or '' }}" 
                          class="w-24 h-24 rounded-full object-cover border-4 border-amber-400 bg-amber-50 flex items-center justify-center font-bold text-2xl text-amber-800 {{ 'hidden' if not estado.fotos.get(p.nombre) else '' }}">
@@ -127,7 +134,12 @@ HTML_TEMPLATE = """
 
         <!-- Tags Categoría -->
         <div class="bg-white p-6 rounded-2xl border border-amber-100 card-shadow space-y-6">
-            <h2 class="text-lg font-extrabold text-slate-800">🏷️ Tags Cierre de Incidentes (Haz clic para copiar)</h2>
+            <div class="flex flex-wrap justify-between items-center gap-3">
+                <h2 class="text-lg font-extrabold text-slate-800">🏷️ Tags Cierre de Incidentes (Haz clic para copiar)</h2>
+                <button onclick="agregarNuevoGrupo()" class="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-extrabold rounded-xl transition text-xs shadow-md">
+                    ➕ Nuevo grupo
+                </button>
+            </div>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-6" id="tags-container"></div>
         </div>
 
@@ -151,29 +163,110 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let tagsData = {{ estado.tags | tojson }};
+        // Firebase no guarda listas vacías: usamos "" como marcador y lo filtramos acá
+        function normalizarTags(raw) {
+            const out = {};
+            for (const [k, v] of Object.entries(raw || {})) {
+                out[k] = (Array.isArray(v) ? v : Object.values(v || {})).filter(t => t);
+            }
+            return out;
+        }
+
+        let tagsData = normalizarTags({{ tags | tojson }});
+
+        function catPorIndice(ci) { return Object.keys(tagsData)[ci]; }
+
+        // Cada cambio se manda al servidor como una acción puntual. El servidor lee los tags
+        // actuales de Firebase, aplica SOLO ese cambio y devuelve la lista completa actualizada.
+        // Así nunca se pisa lo que agregó otra persona ni se pierde nada si Firebase falla.
+        async function accionTags(payload) {
+            try {
+                const res = await fetch('/api/tags', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert('⚠️ ' + (data.error || 'No se pudo guardar. Probá de nuevo.'));
+                    return;
+                }
+                tagsData = normalizarTags(data.tags);
+                renderTags();
+            } catch (e) {
+                alert('⚠️ No se pudo conectar para guardar. No se perdió nada, probá de nuevo.');
+            }
+        }
 
         function renderTags() {
             const container = document.getElementById('tags-container');
             container.innerHTML = '';
-            for (const [cat, tags] of Object.entries(tagsData)) {
-                let tagsHTML = tags.map(t => `
-                    <button onclick="copiarTag(this, '${t}')" class="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-semibold rounded-lg transition text-left flex items-center gap-1.5">
-                        <span>${t}</span>
-                        <span class="check-icon hidden text-emerald-600 font-bold">✅</span>
-                    </button>
+            Object.entries(tagsData).forEach(([cat, tags], ci) => {
+                let tagsHTML = tags.map((t, ti) => `
+                    <div class="relative group">
+                        <button onclick="copiarTag(this, '${t}')" class="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-semibold rounded-lg transition text-left flex items-center gap-1.5">
+                            <span>${t}</span>
+                            <span class="check-icon hidden text-emerald-600 font-bold">✅</span>
+                        </button>
+                        <button onclick="eliminarTag(${ci}, ${ti})" title="Eliminar tag" class="absolute -top-2 -right-2 hidden group-hover:flex w-4 h-4 items-center justify-center rounded-full bg-red-500 hover:bg-red-600 text-white text-[10px] font-bold leading-none shadow">×</button>
+                    </div>
                 `).join('');
 
                 container.innerHTML += `
                     <div class="border border-amber-100 rounded-xl p-4 bg-amber-50/20 space-y-3">
-                        <div class="flex justify-between items-center">
-                            <h3 class="font-extrabold text-xs text-amber-900 uppercase tracking-wider">${cat}</h3>
-                            <button onclick="agregarNuevoTag('${cat}')" class="text-xs font-bold text-amber-600 hover:text-amber-800 hover:underline">+ Agregar</button>
+                        <div class="flex justify-between items-center gap-2">
+                            <h3 onclick="renombrarGrupo(${ci})" title="Clic para editar el título" class="font-extrabold text-xs text-amber-900 uppercase tracking-wider cursor-pointer hover:underline">${cat} <span class="text-amber-400 font-normal">✏️</span></h3>
+                            <div class="flex items-center gap-3 shrink-0">
+                                <button onclick="agregarNuevoTag(${ci})" class="text-xs font-bold text-amber-600 hover:text-amber-800 hover:underline">+ Agregar</button>
+                                <button onclick="eliminarGrupo(${ci})" title="Eliminar grupo" class="text-xs font-bold text-red-400 hover:text-red-600">🗑️</button>
+                            </div>
                         </div>
-                        <div class="flex flex-wrap gap-2">${tagsHTML}</div>
+                        <div class="flex flex-wrap gap-2">${tagsHTML || '<span class="text-xs text-amber-800/50 italic">Sin tags todavía</span>'}</div>
                     </div>
                 `;
+            });
+        }
+
+        function nombreGrupoValido(nombre, actual) {
+            if (!nombre) return false;
+            if (['.', '#', '$', '[', ']', '/'].some(c => nombre.includes(c))) {
+                alert('El título no puede contener los caracteres . # $ [ ] /');
+                return false;
             }
+            if (nombre !== actual && Object.prototype.hasOwnProperty.call(tagsData, nombre)) {
+                alert('Ya existe un grupo con ese título.');
+                return false;
+            }
+            return true;
+        }
+
+        async function agregarNuevoGrupo() {
+            const val = prompt('Título del nuevo grupo:', '');
+            const nombre = val ? val.trim() : '';
+            if (!nombreGrupoValido(nombre, null)) return;
+            await accionTags({ accion: 'agregar_grupo', grupo: nombre });
+        }
+
+        async function renombrarGrupo(ci) {
+            const actual = catPorIndice(ci);
+            const val = prompt('Nuevo título del grupo:', actual);
+            const nombre = val ? val.trim() : '';
+            if (!nombre || nombre === actual || !nombreGrupoValido(nombre, actual)) return;
+            await accionTags({ accion: 'renombrar_grupo', grupo: actual, nuevo: nombre });
+        }
+
+        async function eliminarGrupo(ci) {
+            const cat = catPorIndice(ci);
+            const n = tagsData[cat].length;
+            if (!confirm(`¿Eliminar el grupo "${cat}"${n ? ` y sus ${n} tag(s)` : ''}?`)) return;
+            await accionTags({ accion: 'eliminar_grupo', grupo: cat });
+        }
+
+        async function eliminarTag(ci, ti) {
+            const cat = catPorIndice(ci);
+            const tag = tagsData[cat][ti];
+            if (!confirm(`¿Eliminar el tag "${tag}" de ${cat}?`)) return;
+            await accionTags({ accion: 'eliminar_tag', grupo: cat, tag: tag });
         }
 
         function copiarTag(btn, texto) {
@@ -183,16 +276,11 @@ HTML_TEMPLATE = """
             setTimeout(() => { check.classList.add('hidden'); }, 1000);
         }
 
-        async function agregarNuevoTag(categoria) {
+        async function agregarNuevoTag(ci) {
+            const categoria = catPorIndice(ci);
             const promptVal = prompt(`Nuevo Tag para ${categoria}:`, "-C:");
             if (promptVal && promptVal.trim() !== "") {
-                tagsData[categoria].push(promptVal.trim());
-                renderTags();
-                await fetch('/api/guardar_tags', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ tags: tagsData })
-                });
+                await accionTags({ accion: 'agregar_tag', grupo: categoria, tag: promptVal.trim() });
             }
         }
 
@@ -322,23 +410,118 @@ HTML_TEMPLATE = """
 
 @app.route('/')
 def home():
-    return render_template_string(HTML_TEMPLATE, integrantes=EQUIPO_AV, estado=obtener_estado_nube())
+    estado = obtener_estado_nube()
+    estado.setdefault('conteo_diario', {})
+    estado.setdefault('conteo_mensual', {})
+    # Si el robot todavía no corrió hoy, el "Hoy" arranca en 0 (Render está en UTC, se usa hora de Argentina)
+    hoy = datetime.now(timezone(timedelta(hours=-3))).strftime("%Y-%m-%d")
+    if estado.get('fecha_operacion') != hoy:
+        estado['conteo_diario'] = {p["nombre"]: 0 for p in EQUIPO_AV}
+    # A quién le toca el próximo ticket
+    turno_idx = (estado.get('ultimo_indice', -1) + 1) % len(EQUIPO_AV)
+    try:
+        tags = leer_tags()
+    except Exception:
+        tags = _limpiar_tags(estado.get('tags')) or DEFAULT_TAGS
+    return render_template_string(HTML_TEMPLATE, integrantes=EQUIPO_AV, estado=estado, turno_idx=turno_idx, tags=tags)
 
 @app.route('/api/guardar_foto', methods=['POST'])
 def api_guardar_foto():
-    data = request.json
-    estado = obtener_estado_nube()
-    estado['fotos'][data['nombre']] = data['foto']
-    guardar_estado_nube(estado)
+    data = request.json or {}
+    nombre, foto = data.get('nombre'), data.get('foto')
+    if nombre not in [p["nombre"] for p in EQUIPO_AV] or not foto:
+        return jsonify({"success": False}), 400
+    # Se guarda SOLO la foto de esa persona, sin tocar el resto del estado
+    foto_url = FIREBASE_URL.rsplit('.json', 1)[0] + '/fotos/' + quote(nombre) + '.json'
+    try:
+        requests.put(foto_url, json=foto, timeout=10)
+    except Exception as e:
+        print("Error al guardar foto en Firebase desde Render:", e)
+        return jsonify({"success": False}), 500
     return jsonify({"success": True})
 
-@app.route('/api/guardar_tags', methods=['POST'])
-def api_guardar_tags():
-    data = request.json
-    estado = obtener_estado_nube()
-    estado['tags'] = data['tags']
-    guardar_estado_nube(estado)
-    return jsonify({"success": True})
+# --- TAGS: se guardan en "estado/tags" y además en una copia de respaldo fuera de "estado" ---
+TAGS_URL = FIREBASE_URL.rsplit('.json', 1)[0] + '/tags.json'
+RESPALDO_TAGS_URL = FIREBASE_URL.rsplit('/', 1)[0] + '/respaldo_tags.json'
+CARACTERES_PROHIBIDOS = '.#$[]/'
+
+def _limpiar_tags(raw):
+    """Convierte lo que devuelve Firebase en {grupo: [tags]} sin los marcadores vacíos."""
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for grupo, lista in raw.items():
+        if isinstance(lista, dict):
+            lista = list(lista.values())
+        out[grupo] = [t for t in (lista or []) if t]
+    return out
+
+def leer_tags():
+    """Lee los tags actuales. Si Firebase no responde, lanza excepción (nunca devuelve algo inventado para guardar)."""
+    res = requests.get(TAGS_URL, timeout=5)
+    res.raise_for_status()
+    tags = _limpiar_tags(res.json())
+    if tags is None:
+        # Si por algún motivo se borraron de "estado", se recuperan del respaldo
+        res2 = requests.get(RESPALDO_TAGS_URL, timeout=5)
+        res2.raise_for_status()
+        tags = _limpiar_tags(res2.json())
+    if tags is None:
+        tags = {k: list(v) for k, v in DEFAULT_TAGS.items()}
+    return tags
+
+def escribir_tags(tags):
+    # Firebase borra las listas vacías: "" como marcador para que un grupo sin tags no desaparezca
+    payload = {k: (v if v else [""]) for k, v in tags.items()}
+    requests.put(TAGS_URL, json=payload, timeout=5).raise_for_status()
+    try:
+        requests.put(RESPALDO_TAGS_URL, json=payload, timeout=5)
+    except Exception as e:
+        print("Aviso: no se pudo actualizar el respaldo de tags:", e)
+
+@app.route('/api/tags', methods=['POST'])
+def api_tags():
+    data = request.json or {}
+    accion = data.get('accion')
+    grupo = (data.get('grupo') or '').strip()
+    tag = (data.get('tag') or '').strip()
+    nuevo = (data.get('nuevo') or '').strip()
+
+    for nombre in (grupo, nuevo):
+        if any(c in nombre for c in CARACTERES_PROHIBIDOS):
+            return jsonify({"success": False, "error": "El título no puede contener . # $ [ ] /"}), 400
+
+    try:
+        tags = leer_tags()  # siempre la versión más nueva, para sumar sobre lo que ya hay
+    except Exception as e:
+        print("Error leyendo tags de Firebase:", e)
+        return jsonify({"success": False, "error": "No se pudo leer Firebase. No se guardó nada para no perder datos, probá de nuevo."}), 503
+
+    if accion == 'agregar_tag' and grupo and tag:
+        tags.setdefault(grupo, [])
+        if tag not in tags[grupo]:
+            tags[grupo].append(tag)
+    elif accion == 'eliminar_tag' and grupo in tags:
+        tags[grupo] = [t for t in tags[grupo] if t != tag]
+    elif accion == 'agregar_grupo' and grupo:
+        if grupo in tags:
+            return jsonify({"success": False, "error": "Ya existe un grupo con ese título.", "tags": tags}), 409
+        tags[grupo] = []
+    elif accion == 'renombrar_grupo' and grupo in tags and nuevo:
+        if nuevo in tags and nuevo != grupo:
+            return jsonify({"success": False, "error": "Ya existe un grupo con ese título.", "tags": tags}), 409
+        tags = {(nuevo if k == grupo else k): v for k, v in tags.items()}
+    elif accion == 'eliminar_grupo' and grupo in tags:
+        del tags[grupo]
+    else:
+        return jsonify({"success": False, "error": "Acción no válida.", "tags": tags}), 400
+
+    try:
+        escribir_tags(tags)
+    except Exception as e:
+        print("Error al guardar tags en Firebase desde Render:", e)
+        return jsonify({"success": False, "error": "No se pudo guardar en Firebase, probá de nuevo."}), 503
+    return jsonify({"success": True, "tags": tags})
 
 @app.route('/api/simular', methods=['POST'])
 def api_simular():
